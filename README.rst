@@ -80,6 +80,9 @@ The following GUCs can be configured, in ``postgresql.conf``:
   issued directly by clients), all to also track nested statements (such as
   statements invoked within functions), or none to disable statement statistics
   collection.
+- *pg_stat_kcache.track_errors* (bool, default off): includes CPU time and other
+  resource usage up to an execution error in the usual statement counters.
+  Planning errors are included when planning statistics are enabled.
 - *pg_stat_kcache.track_planning* (bool, default off): controls whether
   planning operations and duration are tracked by pg_stat_kcache (requires
   PostgreSQL 13 or above).

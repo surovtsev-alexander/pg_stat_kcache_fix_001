@@ -221,6 +221,7 @@ static const struct config_enum_entry pgs_track_options[] =
 	{NULL, 0, false}
 };
 
+static bool pgsk_track_errors = false;
 static int	pgsk_track = PGSK_TRACK_TOP;	/* tracking level */
 #if PG_VERSION_NUM >= 130000
 static bool pgsk_track_planning = false;	/* whether to track planning duration */
@@ -325,6 +326,17 @@ _PG_init(void)
 							pgsk_assign_linux_hz_check_hook,
 							NULL,
 							NULL);
+
+	DefineCustomBoolVariable("pg_stat_kcache.track_errors",
+							 "Includes resource usage for statements that raise an error.",
+							 NULL,
+							 &pgsk_track_errors,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	DefineCustomEnumVariable("pg_stat_kcache.track",
 							 "Selects which statements are tracked by pg_stat_kcache.",
@@ -989,6 +1001,12 @@ pgsk_planner(Query *parse,
 		PG_CATCH();
 		{
 			nesting_level--;
+			if (pgsk_track_errors)
+			{
+				getrusage(RUSAGE_SELF, &rusage_end);
+				pgsk_compute_counters(&counters, rusage_start, &rusage_end, NULL);
+				pgsk_entry_store(parse->queryId, PGSK_PLAN, counters);
+			}
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -1046,6 +1064,41 @@ pgsk_planner(Query *parse,
 #endif
 
 static void
+pgsk_store_exec(QueryDesc *queryDesc, bool failed)
+{
+	pgsk_queryid queryId;
+	struct rusage rusage_end;
+	pgskCounters counters;
+
+	if (pgsk_enabled(nesting_level))
+	{
+		struct rusage *rusage_start = &exec_rusage_start[nesting_level];
+
+		/* capture kernel usage stats in rusage_end */
+		getrusage(RUSAGE_SELF, &rusage_end);
+
+#if PG_VERSION_NUM >= 90600
+		if (IsParallelWorker())
+			queryId = pgsk->queryids[ParallelLeaderProcNumber];
+		else
+#endif
+		queryId = queryDesc->plannedstmt->queryId;
+
+		pgsk_compute_counters(&counters, rusage_start, &rusage_end,
+							  failed ? NULL : queryDesc);
+
+		/* store current number of block reads and writes */
+		pgsk_entry_store(queryId, PGSK_EXEC, counters);
+
+		if (!failed && pgsk_counters_hook)
+		    pgsk_counters_hook(&counters,
+							   (const char *)queryDesc->sourceText,
+							   nesting_level,
+							   PGSK_EXEC);
+	}
+}
+
+static void
 pgsk_ExecutorStart (QueryDesc *queryDesc, int eflags)
 {
 	if (pgsk_enabled(nesting_level))
@@ -1064,11 +1117,20 @@ pgsk_ExecutorStart (QueryDesc *queryDesc, int eflags)
 #endif
 	}
 
-	/* give control back to PostgreSQL */
-	if (prev_ExecutorStart)
-		prev_ExecutorStart(queryDesc, eflags);
-	else
-		standard_ExecutorStart(queryDesc, eflags);
+	PG_TRY();
+	{
+		if (prev_ExecutorStart)
+			prev_ExecutorStart(queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+	}
+	PG_CATCH();
+	{
+		if (pgsk_track_errors)
+			pgsk_store_exec(queryDesc, true);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 }
 
 /*
@@ -1107,6 +1169,8 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 	PG_CATCH();
 	{
 		nesting_level--;
+		if (pgsk_track_errors)
+			pgsk_store_exec(queryDesc, true);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1130,6 +1194,8 @@ pgsk_ExecutorFinish(QueryDesc *queryDesc)
 	PG_CATCH();
 	{
 		nesting_level--;
+		if (pgsk_track_errors)
+			pgsk_store_exec(queryDesc, true);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1138,35 +1204,7 @@ pgsk_ExecutorFinish(QueryDesc *queryDesc)
 static void
 pgsk_ExecutorEnd (QueryDesc *queryDesc)
 {
-	pgsk_queryid queryId;
-	struct rusage rusage_end;
-	pgskCounters counters;
-
-	if (pgsk_enabled(nesting_level))
-	{
-		struct rusage *rusage_start = &exec_rusage_start[nesting_level];
-
-		/* capture kernel usage stats in rusage_end */
-		getrusage(RUSAGE_SELF, &rusage_end);
-
-#if PG_VERSION_NUM >= 90600
-		if (IsParallelWorker())
-			queryId = pgsk->queryids[ParallelLeaderProcNumber];
-		else
-#endif
-		queryId = queryDesc->plannedstmt->queryId;
-
-		pgsk_compute_counters(&counters, rusage_start, &rusage_end, queryDesc);
-
-		/* store current number of block reads and writes */
-		pgsk_entry_store(queryId, PGSK_EXEC, counters);
-
-		if (pgsk_counters_hook)
-		    pgsk_counters_hook(&counters,
-							   (const char *)queryDesc->sourceText,
-							   nesting_level,
-							   PGSK_EXEC);
-	}
+	pgsk_store_exec(queryDesc, false);
 
 	/* give control back to PostgreSQL */
 	if (prev_ExecutorEnd)
