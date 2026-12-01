@@ -149,6 +149,10 @@ typedef struct pgskExecState
 {
 	QueryDesc *query_desc;
 	pgskCounters counters;
+	struct rusage start;
+	bool cursor;
+	bool failed;
+	bool reported;
 #if PG_VERSION_NUM >= 90500
 	MemoryContextCallback cleanup;
 #else
@@ -250,6 +254,7 @@ static const struct config_enum_entry pgs_track_options[] =
 
 static int	pgsk_track = PGSK_TRACK_TOP;	/* tracking level */
 static bool pgsk_track_cursors = false; /* measure cursor execution intervals */
+static bool pgsk_track_errors = false; /* include failed operations */
 #if PG_VERSION_NUM >= 130000
 static bool pgsk_track_planning = false;	/* whether to track planning duration */
 #endif
@@ -359,6 +364,17 @@ _PG_init(void)
 							 &pgsk_track,
 							 PGSK_TRACK_TOP,
 							 pgs_track_options,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable("pg_stat_kcache.track_errors",
+							 "Includes resource usage of failed planning and execution.",
+							 NULL,
+							 &pgsk_track_errors,
+							 false,
 							 PGC_SUSET,
 							 0,
 							 NULL,
@@ -1002,6 +1018,12 @@ pgsk_planner(Query *parse,
 		PG_CATCH();
 		{
 			nesting_level--;
+			if (pgsk_track_errors)
+			{
+				getrusage(RUSAGE_SELF, &rusage_end);
+				pgsk_compute_counters(&counters, rusage_start, &rusage_end);
+				pgsk_entry_store(parse->queryId, PGSK_PLAN, counters);
+			}
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -1161,6 +1183,50 @@ pgsk_exec_accumulate(pgskExecState *state, struct rusage *start)
 #endif
 }
 
+/* Failed executors may be cleaned up through ExecutorEnd as well. */
+static void
+pgsk_store_exec(QueryDesc *queryDesc, pgskExecState *state,
+				bool failed, struct rusage *start)
+{
+	pgsk_queryid queryId;
+	pgskCounters counters;
+
+	if (!pgsk_enabled(nesting_level) ||
+		(state && (state->reported || (state->failed && !failed))))
+		return;
+
+	if (state && state->cursor)
+		counters = state->counters;
+	else
+	{
+		struct rusage end;
+
+		if (!start)
+			start = state ? &state->start : &exec_rusage_start[nesting_level];
+		getrusage(RUSAGE_SELF, &end);
+		pgsk_compute_counters(&counters, start, &end);
+	}
+
+#if PG_VERSION_NUM >= 90600
+	if (IsParallelWorker())
+		queryId = pgsk->queryids[ParallelLeaderProcNumber];
+	else
+#endif
+		queryId = queryDesc->plannedstmt->queryId;
+
+	/* Instrumentation may still be running when execution raises an error. */
+	if (!failed)
+		pgsk_correct_cpu_counters(&counters, queryDesc);
+
+	pgsk_entry_store(queryId, PGSK_EXEC, counters);
+	if (state)
+		state->reported = true;
+
+	if (!failed && pgsk_counters_hook)
+		pgsk_counters_hook(&counters, queryDesc->sourceText,
+						   nesting_level, PGSK_EXEC);
+}
+
 /*
  * SQL and SPI cursors have portal names (SPI generates one if necessary).
  * Named protocol portals can also outlive a single execution.  Match the plan
@@ -1182,11 +1248,12 @@ pgsk_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	bool enabled = pgsk_enabled(nesting_level);
 	bool cursor = enabled && pgsk_track_cursors && pgsk_is_cursor(queryDesc);
+	bool keep_state = enabled && (cursor || pgsk_track_errors);
 	struct rusage start;
 
 	if (enabled)
 	{
-		if (cursor)
+		if (keep_state)
 			getrusage(RUSAGE_SELF, &start);
 		else
 			getrusage(RUSAGE_SELF, &exec_rusage_start[nesting_level]);
@@ -1196,12 +1263,23 @@ pgsk_ExecutorStart(QueryDesc *queryDesc, int eflags)
 #endif
 	}
 
-	if (prev_ExecutorStart)
-		prev_ExecutorStart(queryDesc, eflags);
-	else
-		standard_ExecutorStart(queryDesc, eflags);
+	PG_TRY();
+	{
+		if (prev_ExecutorStart)
+			prev_ExecutorStart(queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+	}
+	PG_CATCH();
+	{
+		if (enabled && pgsk_track_errors)
+			pgsk_store_exec(queryDesc, NULL, true,
+							keep_state ? &start : &exec_rusage_start[nesting_level]);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
-	if (cursor)
+	if (keep_state)
 	{
 		pgskExecState *state;
 		pgskExecEntry *entry;
@@ -1239,7 +1317,10 @@ pgsk_ExecutorStart(QueryDesc *queryDesc, int eflags)
 #endif
 		entry = hash_search(pgsk_exec_states, &queryDesc, HASH_ENTER, NULL);
 		entry->state = state;
-		pgsk_exec_accumulate(state, &start);
+		state->cursor = cursor;
+		state->start = start;
+		if (cursor)
+			pgsk_exec_accumulate(state, &start);
 	}
 }
 
@@ -1262,11 +1343,11 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 	pgskExecState *state = pgsk_exec_find(queryDesc);
 	struct rusage start;
 
-	if (state)
+	if (state && state->cursor)
 		getrusage(RUSAGE_SELF, &start);
 #if PG_VERSION_NUM >= 90600
 	/* Another executor may have run since the preceding FETCH. */
-	if (state && pgsk_enabled(nesting_level) && !IsParallelWorker())
+	if (state && state->cursor && pgsk_enabled(nesting_level) && !IsParallelWorker())
 		pgsk_set_queryid(queryDesc->plannedstmt->queryId);
 #endif
 	nesting_level++;
@@ -1289,11 +1370,19 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 	PG_CATCH();
 	{
 		nesting_level--;
+		if (state)
+			state->failed = true;
+		if (pgsk_track_errors)
+		{
+			if (state && state->cursor)
+				pgsk_exec_accumulate(state, &start);
+			pgsk_store_exec(queryDesc, state, true, NULL);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
-	if (state)
+	if (state && state->cursor)
 		pgsk_exec_accumulate(state, &start);
 }
 
@@ -1306,11 +1395,11 @@ pgsk_ExecutorFinish(QueryDesc *queryDesc)
 	pgskExecState *state = pgsk_exec_find(queryDesc);
 	struct rusage start;
 
-	if (state)
+	if (state && state->cursor)
 		getrusage(RUSAGE_SELF, &start);
 #if PG_VERSION_NUM >= 90600
 	/* Another executor may have run since the preceding FETCH. */
-	if (state && pgsk_enabled(nesting_level) && !IsParallelWorker())
+	if (state && state->cursor && pgsk_enabled(nesting_level) && !IsParallelWorker())
 		pgsk_set_queryid(queryDesc->plannedstmt->queryId);
 #endif
 	nesting_level++;
@@ -1325,52 +1414,28 @@ pgsk_ExecutorFinish(QueryDesc *queryDesc)
 	PG_CATCH();
 	{
 		nesting_level--;
+		if (state)
+			state->failed = true;
+		if (pgsk_track_errors)
+		{
+			if (state && state->cursor)
+				pgsk_exec_accumulate(state, &start);
+			pgsk_store_exec(queryDesc, state, true, NULL);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
-	if (state)
+	if (state && state->cursor)
 		pgsk_exec_accumulate(state, &start);
 }
 
 static void
 pgsk_ExecutorEnd (QueryDesc *queryDesc)
 {
-	pgsk_queryid queryId;
 	pgskExecState *state = pgsk_exec_find(queryDesc);
-	pgskCounters counters;
 
-	if (pgsk_enabled(nesting_level))
-	{
-		if (state)
-			counters = state->counters;
-		else
-		{
-			struct rusage end;
-
-			getrusage(RUSAGE_SELF, &end);
-			pgsk_compute_counters(&counters,
-								  &exec_rusage_start[nesting_level], &end);
-		}
-
-#if PG_VERSION_NUM >= 90600
-		if (IsParallelWorker())
-			queryId = pgsk->queryids[ParallelLeaderProcNumber];
-		else
-#endif
-		queryId = queryDesc->plannedstmt->queryId;
-
-		pgsk_correct_cpu_counters(&counters, queryDesc);
-
-		/* store current number of block reads and writes */
-		pgsk_entry_store(queryId, PGSK_EXEC, counters);
-
-		if (pgsk_counters_hook)
-		    pgsk_counters_hook(&counters,
-							   (const char *)queryDesc->sourceText,
-							   nesting_level,
-							   PGSK_EXEC);
-	}
+	pgsk_store_exec(queryDesc, state, false, NULL);
 
 #if PG_VERSION_NUM < 90500
 	if (state)
