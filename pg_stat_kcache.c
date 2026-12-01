@@ -249,6 +249,7 @@ static const struct config_enum_entry pgs_track_options[] =
 };
 
 static int	pgsk_track = PGSK_TRACK_TOP;	/* tracking level */
+static bool pgsk_track_cursors = false; /* measure cursor execution intervals */
 #if PG_VERSION_NUM >= 130000
 static bool pgsk_track_planning = false;	/* whether to track planning duration */
 #endif
@@ -358,6 +359,17 @@ _PG_init(void)
 							 &pgsk_track,
 							 PGSK_TRACK_TOP,
 							 pgs_track_options,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable("pg_stat_kcache.track_cursors",
+							 "Tracks cursor resources per executor call.",
+							 "Applies to cursors opened after the setting is changed.",
+							 &pgsk_track_cursors,
+							 false,
 							 PGC_SUSET,
 							 0,
 							 NULL,
@@ -1169,7 +1181,7 @@ static void
 pgsk_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	bool enabled = pgsk_enabled(nesting_level);
-	bool cursor = enabled && pgsk_is_cursor(queryDesc);
+	bool cursor = enabled && pgsk_track_cursors && pgsk_is_cursor(queryDesc);
 	struct rusage start;
 
 	if (enabled)
