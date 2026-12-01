@@ -60,8 +60,14 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/spin.h"
+#include "tcop/pquery.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
+#include "utils/portal.h"
+#if PG_VERSION_NUM < 90500
+#include "utils/resowner.h"
+#endif
 #if PG_VERSION_NUM >= 160000
 #include "utils/pg_rusage.h"
 #endif
@@ -135,7 +141,28 @@ typedef enum pgskVersion
 /* Magic number identifying the stats file format */
 static const uint32 PGSK_FILE_HEADER = 0x20240914;
 
-static struct	rusage exec_rusage_start[PGSK_MAX_NESTED_LEVEL];
+/* Ordinary statements retain the original start/end measurement. */
+static struct rusage exec_rusage_start[PGSK_MAX_NESTED_LEVEL];
+
+/* Cursors need separate accumulators because execution can be suspended. */
+typedef struct pgskExecState
+{
+	QueryDesc *query_desc;
+	pgskCounters counters;
+#if PG_VERSION_NUM >= 90500
+	MemoryContextCallback cleanup;
+#else
+	ResourceOwner owner;
+#endif
+} pgskExecState;
+
+typedef struct pgskExecEntry
+{
+	QueryDesc *query_desc; /* hash key, must be first */
+	pgskExecState *state;
+} pgskExecEntry;
+
+static HTAB *pgsk_exec_states = NULL;
 #if PG_VERSION_NUM >= 130000
 static struct	rusage plan_rusage_start[PGSK_MAX_NESTED_LEVEL];
 #endif
@@ -179,7 +206,7 @@ typedef struct pgskSharedState
 
 /*---- Local variables ----*/
 
-/* Current nesting depth of planner/ExecutorRun/ProcessUtility calls */
+/* Current nesting depth of planner/ExecutorRun/ExecutorFinish calls */
 static int	nesting_level = 0;
 
 
@@ -293,8 +320,7 @@ static int	pgsk_match_fn(const void *key1, const void *key2, Size keysize);
 static bool pgsk_assign_linux_hz_check_hook(int *newval, void **extra, GucSource source);
 static void pgsk_compute_counters(pgskCounters *counters,
 								  struct rusage *rusage_start,
-								  struct rusage *rusage_end,
-								  QueryDesc *queryDesc);
+								  struct rusage *rusage_end);
 #if PG_VERSION_NUM >= 90600
 static Size pgsk_queryids_array_size(void);
 static void pgsk_set_queryid(pgsk_queryid queryid);
@@ -417,36 +443,11 @@ pgsk_assign_linux_hz_check_hook(int *newval, void **extra, GucSource source)
 static void
 pgsk_compute_counters(pgskCounters *counters,
 					  struct rusage *rusage_start,
-					  struct rusage *rusage_end,
-					  QueryDesc *queryDesc)
+					  struct rusage *rusage_end)
 {
 		/* Compute CPU time delta */
 		counters->utime = TIMEVAL_DIFF(rusage_start->ru_utime, rusage_end->ru_utime);
 		counters->stime = TIMEVAL_DIFF(rusage_start->ru_stime, rusage_end->ru_stime);
-
-		if (queryDesc && queryDesc->query_instr)
-		{
-			double		total;
-
-#if PG_VERSION_NUM < 190000
-			/* Make sure stats accumulation is done */
-			InstrEndLoop(queryDesc->query_instr);
-
-			total = queryDesc->query_instr->total;
-#else
-			total = INSTR_TIME_GET_DOUBLE(queryDesc->query_instr->total);
-#endif
-
-			/*
-			 * We only consider values greater than 3 * linux tick, otherwise the
-			 * bias is too big
-			 */
-			if (total < (3. / pgsk_linux_hz))
-			{
-				counters->stime = 0;
-				counters->utime = total;
-			}
-		}
 
 #ifdef HAVE_GETRUSAGE
 		/* Compute the rest of the counters */
@@ -996,7 +997,7 @@ pgsk_planner(Query *parse,
 		/* capture kernel usage stats in rusage_end */
 		getrusage(RUSAGE_SELF, &rusage_end);
 
-		pgsk_compute_counters(&counters, rusage_start, &rusage_end, NULL);
+		pgsk_compute_counters(&counters, rusage_start, &rusage_end);
 
 		/* store current number of block reads and writes */
 		pgsk_entry_store(parse->queryId, PGSK_PLAN, counters);
@@ -1046,33 +1047,192 @@ pgsk_planner(Query *parse,
 #endif
 
 static void
-pgsk_ExecutorStart (QueryDesc *queryDesc, int eflags)
+pgsk_correct_cpu_counters(pgskCounters *counters, QueryDesc *queryDesc)
 {
-	if (pgsk_enabled(nesting_level))
+	if (queryDesc && queryDesc->query_instr)
 	{
-		struct rusage *rusage_start = &exec_rusage_start[nesting_level];
+		double		total;
 
-		/* capture kernel usage stats in rusage_start */
-		getrusage(RUSAGE_SELF, rusage_start);
+#if PG_VERSION_NUM < 190000
+		/* Make sure stats accumulation is done */
+		InstrEndLoop(queryDesc->query_instr);
 
-#if PG_VERSION_NUM >= 90600
-		/* Save the queryid so parallel worker can retrieve it */
-		if (!IsParallelWorker())
+		total = queryDesc->query_instr->total;
+#else
+		total = INSTR_TIME_GET_DOUBLE(queryDesc->query_instr->total);
+#endif
+
+		/*
+		 * We only consider values greater than 3 * linux tick, otherwise the
+		 * bias is too big
+		 */
+		if (total < (3. / pgsk_linux_hz))
 		{
-			pgsk_set_queryid(queryDesc->plannedstmt->queryId);
+			counters->stime = 0;
+			counters->utime = total;
 		}
+	}
+}
+
+#if PG_VERSION_NUM >= 90500
+static void
+pgsk_exec_cleanup(void *arg)
+{
+	pgskExecState *state = (pgskExecState *) arg;
+
+	hash_search(pgsk_exec_states, &state->query_desc, HASH_REMOVE, NULL);
+}
+#else
+/* PostgreSQL 9.4 has no memory context callbacks. */
+static void
+pgsk_exec_release(ResourceReleasePhase phase, bool isCommit,
+				  bool isTopLevel, void *arg)
+{
+	HASH_SEQ_STATUS scan;
+	pgskExecEntry *entry;
+
+	if (phase != RESOURCE_RELEASE_AFTER_LOCKS)
+		return;
+
+	hash_seq_init(&scan, pgsk_exec_states);
+	while ((entry = hash_seq_search(&scan)) != NULL)
+	{
+		pgskExecState *state = entry->state;
+
+		if (!state)
+		{
+			QueryDesc *query_desc = entry->query_desc;
+
+			hash_search(pgsk_exec_states, &query_desc, HASH_REMOVE, NULL);
+		}
+		else if (state->owner == CurrentResourceOwner)
+		{
+			hash_search(pgsk_exec_states, &state->query_desc, HASH_REMOVE, NULL);
+			pfree(state);
+		}
+	}
+}
+#endif
+
+static pgskExecState *
+pgsk_exec_find(QueryDesc *queryDesc)
+{
+	pgskExecEntry *entry;
+
+	if (!pgsk_exec_states || hash_get_num_entries(pgsk_exec_states) == 0)
+		return NULL;
+	entry = hash_search(pgsk_exec_states, &queryDesc, HASH_FIND, NULL);
+	return entry ? entry->state : NULL;
+}
+
+static void
+pgsk_exec_accumulate(pgskExecState *state, struct rusage *start)
+{
+	struct rusage end;
+	pgskCounters delta;
+
+	getrusage(RUSAGE_SELF, &end);
+	pgsk_compute_counters(&delta, start, &end);
+	state->counters.utime += delta.utime;
+	state->counters.stime += delta.stime;
+#ifdef HAVE_GETRUSAGE
+	state->counters.minflts += delta.minflts;
+	state->counters.majflts += delta.majflts;
+	state->counters.nswaps += delta.nswaps;
+	state->counters.reads += delta.reads;
+	state->counters.writes += delta.writes;
+	state->counters.msgsnds += delta.msgsnds;
+	state->counters.msgrcvs += delta.msgrcvs;
+	state->counters.nsignals += delta.nsignals;
+	state->counters.nvcsws += delta.nvcsws;
+	state->counters.nivcsws += delta.nivcsws;
+#endif
+}
+
+/*
+ * SQL and SPI cursors have portal names (SPI generates one if necessary).
+ * Named protocol portals can also outlive a single execution.  Match the plan
+ * as nested executor calls may run while the cursor's portal is active.
+ */
+static bool
+pgsk_is_cursor(QueryDesc *queryDesc)
+{
+	return ActivePortal != NULL &&
+		ActivePortal->status == PORTAL_DEFINED &&
+		ActivePortal->strategy == PORTAL_ONE_SELECT &&
+		list_length(ActivePortal->stmts) == 1 &&
+		linitial(ActivePortal->stmts) == queryDesc->plannedstmt &&
+		ActivePortal->name != NULL && ActivePortal->name[0] != '\0';
+}
+
+static void
+pgsk_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	bool enabled = pgsk_enabled(nesting_level);
+	bool cursor = enabled && pgsk_is_cursor(queryDesc);
+	struct rusage start;
+
+	if (enabled)
+	{
+		if (cursor)
+			getrusage(RUSAGE_SELF, &start);
+		else
+			getrusage(RUSAGE_SELF, &exec_rusage_start[nesting_level]);
+#if PG_VERSION_NUM >= 90600
+		if (!IsParallelWorker())
+			pgsk_set_queryid(queryDesc->plannedstmt->queryId);
 #endif
 	}
 
-	/* give control back to PostgreSQL */
 	if (prev_ExecutorStart)
 		prev_ExecutorStart(queryDesc, eflags);
 	else
 		standard_ExecutorStart(queryDesc, eflags);
+
+	if (cursor)
+	{
+		pgskExecState *state;
+		pgskExecEntry *entry;
+
+		if (!pgsk_exec_states)
+		{
+			HASHCTL ctl;
+
+			memset(&ctl, 0, sizeof(ctl));
+			ctl.keysize = sizeof(QueryDesc *);
+			ctl.entrysize = sizeof(pgskExecEntry);
+			ctl.hcxt = TopMemoryContext;
+			pgsk_exec_states = hash_create("pg_stat_kcache executors", 16,
+										  &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+#if PG_VERSION_NUM < 90500
+			RegisterResourceReleaseCallback(pgsk_exec_release, NULL);
+#endif
+		}
+
+#if PG_VERSION_NUM >= 90500
+		state = MemoryContextAllocZero(queryDesc->estate->es_query_cxt,
+									   sizeof(pgskExecState));
+		state->query_desc = queryDesc;
+		state->cleanup.func = pgsk_exec_cleanup;
+		state->cleanup.arg = state;
+		MemoryContextRegisterResetCallback(queryDesc->estate->es_query_cxt,
+										   &state->cleanup);
+#else
+		/* Insert first, so allocation failure cannot leak an unindexed state. */
+		entry = hash_search(pgsk_exec_states, &queryDesc, HASH_ENTER, NULL);
+		entry->state = NULL;
+		state = MemoryContextAllocZero(TopMemoryContext, sizeof(pgskExecState));
+		state->query_desc = queryDesc;
+		state->owner = CurrentResourceOwner;
+#endif
+		entry = hash_search(pgsk_exec_states, &queryDesc, HASH_ENTER, NULL);
+		entry->state = state;
+		pgsk_exec_accumulate(state, &start);
+	}
 }
 
 /*
- * ExecutorRun hook: all we need do is track nesting depth
+ * ExecutorRun hook: accumulate each execution interval independently
  */
 static void
 pgsk_ExecutorRun(QueryDesc *queryDesc,
@@ -1087,6 +1247,16 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 #endif
 )
 {
+	pgskExecState *state = pgsk_exec_find(queryDesc);
+	struct rusage start;
+
+	if (state)
+		getrusage(RUSAGE_SELF, &start);
+#if PG_VERSION_NUM >= 90600
+	/* Another executor may have run since the preceding FETCH. */
+	if (state && pgsk_enabled(nesting_level) && !IsParallelWorker())
+		pgsk_set_queryid(queryDesc->plannedstmt->queryId);
+#endif
 	nesting_level++;
 	PG_TRY();
 	{
@@ -1110,14 +1280,27 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	if (state)
+		pgsk_exec_accumulate(state, &start);
 }
 
 /*
- * ExecutorFinish hook: all we need do is track nesting depth
+ * ExecutorFinish hook: include deferred executor work
  */
 static void
 pgsk_ExecutorFinish(QueryDesc *queryDesc)
 {
+	pgskExecState *state = pgsk_exec_find(queryDesc);
+	struct rusage start;
+
+	if (state)
+		getrusage(RUSAGE_SELF, &start);
+#if PG_VERSION_NUM >= 90600
+	/* Another executor may have run since the preceding FETCH. */
+	if (state && pgsk_enabled(nesting_level) && !IsParallelWorker())
+		pgsk_set_queryid(queryDesc->plannedstmt->queryId);
+#endif
 	nesting_level++;
 	PG_TRY();
 	{
@@ -1133,21 +1316,30 @@ pgsk_ExecutorFinish(QueryDesc *queryDesc)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	if (state)
+		pgsk_exec_accumulate(state, &start);
 }
 
 static void
 pgsk_ExecutorEnd (QueryDesc *queryDesc)
 {
 	pgsk_queryid queryId;
-	struct rusage rusage_end;
+	pgskExecState *state = pgsk_exec_find(queryDesc);
 	pgskCounters counters;
 
 	if (pgsk_enabled(nesting_level))
 	{
-		struct rusage *rusage_start = &exec_rusage_start[nesting_level];
+		if (state)
+			counters = state->counters;
+		else
+		{
+			struct rusage end;
 
-		/* capture kernel usage stats in rusage_end */
-		getrusage(RUSAGE_SELF, &rusage_end);
+			getrusage(RUSAGE_SELF, &end);
+			pgsk_compute_counters(&counters,
+								  &exec_rusage_start[nesting_level], &end);
+		}
 
 #if PG_VERSION_NUM >= 90600
 		if (IsParallelWorker())
@@ -1156,7 +1348,7 @@ pgsk_ExecutorEnd (QueryDesc *queryDesc)
 #endif
 		queryId = queryDesc->plannedstmt->queryId;
 
-		pgsk_compute_counters(&counters, rusage_start, &rusage_end, queryDesc);
+		pgsk_correct_cpu_counters(&counters, queryDesc);
 
 		/* store current number of block reads and writes */
 		pgsk_entry_store(queryId, PGSK_EXEC, counters);
@@ -1168,7 +1360,15 @@ pgsk_ExecutorEnd (QueryDesc *queryDesc)
 							   PGSK_EXEC);
 	}
 
-	/* give control back to PostgreSQL */
+#if PG_VERSION_NUM < 90500
+	if (state)
+	{
+		hash_search(pgsk_exec_states, &queryDesc, HASH_REMOVE, NULL);
+		pfree(state);
+	}
+#endif
+
+	/* ExecutorEnd may delete es_query_cxt and invoke our cleanup callback. */
 	if (prev_ExecutorEnd)
 		prev_ExecutorEnd(queryDesc);
 	else
