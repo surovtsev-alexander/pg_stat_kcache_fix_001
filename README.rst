@@ -80,6 +80,15 @@ The following GUCs can be configured, in ``postgresql.conf``:
   issued directly by clients), all to also track nested statements (such as
   statements invoked within functions), or none to disable statement statistics
   collection.
+- *pg_stat_kcache.track_portals* (bool, default off): measures resource usage
+  separately for each executor call of named and unnamed SELECT portals,
+  including SQL/SPI cursors and ordinary client SELECT statements. This adds
+  resource measurements and per-portal state. The setting applies when a
+  portal is started. Existing portals retain their accounting method until
+  their executor is released. Tracking eligibility and the top-level flag are
+  determined at executor startup, even if the portal is subsequently used or
+  closed at another nesting level.
+
 - *pg_stat_kcache.track_planning* (bool, default off): controls whether
   planning operations and duration are tracked by pg_stat_kcache (requires
   PostgreSQL 13 or above).

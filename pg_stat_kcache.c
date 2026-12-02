@@ -60,8 +60,14 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/spin.h"
+#include "tcop/pquery.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
+#include "utils/portal.h"
+#if PG_VERSION_NUM < 90500
+#include "utils/resowner.h"
+#endif
 #if PG_VERSION_NUM >= 160000
 #include "utils/pg_rusage.h"
 #endif
@@ -135,7 +141,33 @@ typedef enum pgskVersion
 /* Magic number identifying the stats file format */
 static const uint32 PGSK_FILE_HEADER = 0x20240914;
 
+/* Executors without per-portal state use the original start/end measurement. */
 static struct	rusage exec_rusage_start[PGSK_MAX_NESTED_LEVEL];
+
+/* Portal executors need separate accumulators because execution can be suspended. */
+typedef struct portalContext
+{
+	QueryDesc *query_desc;
+	pgskCounters counters;
+	int level; /* nesting level at ExecutorStart */
+	bool tracked;
+#if PG_VERSION_NUM >= 90500
+	MemoryContextCallback cleanup;
+#else
+	ResourceOwner owner;
+#endif
+} portalContext;
+
+typedef struct pgskPortalHashEntry
+{
+	QueryDesc *query_desc; /* hash key, must be first */
+	portalContext *portalCtx;
+} pgskPortalHashEntry;
+
+static HTAB *pgsk_exec_states = NULL;
+#if PG_VERSION_NUM < 90500
+static bool pgsk_portal_callback_registered = false;
+#endif
 #if PG_VERSION_NUM >= 130000
 static struct	rusage plan_rusage_start[PGSK_MAX_NESTED_LEVEL];
 #endif
@@ -222,6 +254,7 @@ static const struct config_enum_entry pgs_track_options[] =
 };
 
 static int	pgsk_track = PGSK_TRACK_TOP;	/* tracking level */
+static bool pgsk_track_portals = false; /* measure SELECT portal execution intervals */
 #if PG_VERSION_NUM >= 130000
 static bool pgsk_track_planning = false;	/* whether to track planning duration */
 #endif
@@ -285,7 +318,7 @@ static pgskEntry *pgsk_entry_alloc(pgskHashKey *key);
 static void pgsk_entry_dealloc(void);
 static void pgsk_entry_reset(void);
 static void pgsk_entry_store(pgsk_queryid queryId, pgskStoreKind kind,
-							 pgskCounters counters);
+							 pgskCounters counters, int level);
 static uint32 pgsk_hash_fn(const void *key, Size keysize);
 static int	pgsk_match_fn(const void *key1, const void *key2, Size keysize);
 
@@ -293,14 +326,26 @@ static int	pgsk_match_fn(const void *key1, const void *key2, Size keysize);
 static bool pgsk_assign_linux_hz_check_hook(int *newval, void **extra, GucSource source);
 static void pgsk_compute_counters(pgskCounters *counters,
 								  struct rusage *rusage_start,
-								  struct rusage *rusage_end,
-								  QueryDesc *queryDesc);
+								  struct rusage *rusage_end);
 #if PG_VERSION_NUM >= 90600
 static Size pgsk_queryids_array_size(void);
 static void pgsk_set_queryid(pgsk_queryid queryid);
 #endif
 
 static int	pgsk_linux_hz = 0;
+
+static bool pgsk_is_portal_query(QueryDesc *queryDesc);
+#if PG_VERSION_NUM >= 90500
+static void pgsk_portal_context_cleanup(void *arg);
+#else
+static void pgsk_portal_context_release(ResourceReleasePhase phase, bool isCommit,
+										bool isTopLevel, void *arg);
+#endif
+static portalContext *pgsk_portal_context_create(QueryDesc *queryDesc,
+												   int level, bool tracked);
+static portalContext *pgsk_portal_context_find(QueryDesc *queryDesc);
+static void pgsk_portal_context_accumulate(portalContext *portalCtx,
+										 struct rusage *start);
 
 void
 _PG_init(void)
@@ -332,6 +377,17 @@ _PG_init(void)
 							 &pgsk_track,
 							 PGSK_TRACK_TOP,
 							 pgs_track_options,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable("pg_stat_kcache.track_portals",
+							 "Tracks resources per executor call for named and unnamed SELECT portals.",
+							 "Applies to portals started after the setting is changed.",
+							 &pgsk_track_portals,
+							 false,
 							 PGC_SUSET,
 							 0,
 							 NULL,
@@ -417,36 +473,11 @@ pgsk_assign_linux_hz_check_hook(int *newval, void **extra, GucSource source)
 static void
 pgsk_compute_counters(pgskCounters *counters,
 					  struct rusage *rusage_start,
-					  struct rusage *rusage_end,
-					  QueryDesc *queryDesc)
+					  struct rusage *rusage_end)
 {
 		/* Compute CPU time delta */
 		counters->utime = TIMEVAL_DIFF(rusage_start->ru_utime, rusage_end->ru_utime);
 		counters->stime = TIMEVAL_DIFF(rusage_start->ru_stime, rusage_end->ru_stime);
-
-		if (queryDesc && queryDesc->query_instr)
-		{
-			double		total;
-
-#if PG_VERSION_NUM < 190000
-			/* Make sure stats accumulation is done */
-			InstrEndLoop(queryDesc->query_instr);
-
-			total = queryDesc->query_instr->total;
-#else
-			total = INSTR_TIME_GET_DOUBLE(queryDesc->query_instr->total);
-#endif
-
-			/*
-			 * We only consider values greater than 3 * linux tick, otherwise the
-			 * bias is too big
-			 */
-			if (total < (3. / pgsk_linux_hz))
-			{
-				counters->stime = 0;
-				counters->utime = total;
-			}
-		}
 
 #ifdef HAVE_GETRUSAGE
 		/* Compute the rest of the counters */
@@ -461,6 +492,34 @@ pgsk_compute_counters(pgskCounters *counters,
 		counters->nvcsws = rusage_end->ru_nvcsw - rusage_start->ru_nvcsw;
 		counters->nivcsws = rusage_end->ru_nivcsw - rusage_start->ru_nivcsw;
 #endif
+}
+
+static void
+pgsk_correct_cpu_counters(pgskCounters *counters, QueryDesc *queryDesc)
+{
+	if (queryDesc && queryDesc->query_instr)
+	{
+		double		total;
+
+#if PG_VERSION_NUM < 190000
+		/* Make sure stats accumulation is done */
+		InstrEndLoop(queryDesc->query_instr);
+
+		total = queryDesc->query_instr->total;
+#else
+		total = INSTR_TIME_GET_DOUBLE(queryDesc->query_instr->total);
+#endif
+
+		/*
+		 * We only consider values greater than 3 * linux tick, otherwise the
+		 * bias is too big
+		 */
+		if (total < (3. / pgsk_linux_hz))
+		{
+			counters->stime = 0;
+			counters->utime = total;
+		}
+	}
 }
 
 #if PG_VERSION_NUM >= 90600
@@ -765,7 +824,7 @@ pgsk_queryids_array_size(void)
 
 static void
 pgsk_entry_store(pgsk_queryid queryId, pgskStoreKind kind,
-				 pgskCounters counters)
+				 pgskCounters counters, int level)
 {
 	volatile pgskEntry *e;
 
@@ -780,7 +839,7 @@ pgsk_entry_store(pgsk_queryid queryId, pgskStoreKind kind,
 	key.userid = GetUserId();
 	key.dbid = MyDatabaseId;
 	key.queryid = queryId;
-	key.top = (nesting_level == 0);
+	key.top = (level == 0);
 
 	/* Lookup the hash table entry with shared lock. */
 	LWLockAcquire(pgsk->lock, LW_SHARED);
@@ -996,10 +1055,10 @@ pgsk_planner(Query *parse,
 		/* capture kernel usage stats in rusage_end */
 		getrusage(RUSAGE_SELF, &rusage_end);
 
-		pgsk_compute_counters(&counters, rusage_start, &rusage_end, NULL);
+		pgsk_compute_counters(&counters, rusage_start, &rusage_end);
 
 		/* store current number of block reads and writes */
-		pgsk_entry_store(parse->queryId, PGSK_PLAN, counters);
+		pgsk_entry_store(parse->queryId, PGSK_PLAN, counters, nesting_level);
 
 		if (pgsk_counters_hook)
 		    pgsk_counters_hook(&counters,
@@ -1045,16 +1104,20 @@ pgsk_planner(Query *parse,
 }
 #endif
 
+
 static void
 pgsk_ExecutorStart (QueryDesc *queryDesc, int eflags)
 {
-	if (pgsk_enabled(nesting_level))
+	bool enabled = pgsk_enabled(nesting_level);
+	bool need_to_handle_portal = pgsk_track_portals && pgsk_is_portal_query(queryDesc);
+	struct rusage start;
+
+	if (enabled)
 	{
-		struct rusage *rusage_start = &exec_rusage_start[nesting_level];
-
-		/* capture kernel usage stats in rusage_start */
-		getrusage(RUSAGE_SELF, rusage_start);
-
+		if (need_to_handle_portal)
+			getrusage(RUSAGE_SELF, &start);
+		else
+			getrusage(RUSAGE_SELF, &exec_rusage_start[nesting_level]);
 #if PG_VERSION_NUM >= 90600
 		/* Save the queryid so parallel worker can retrieve it */
 		if (!IsParallelWorker())
@@ -1069,10 +1132,19 @@ pgsk_ExecutorStart (QueryDesc *queryDesc, int eflags)
 		prev_ExecutorStart(queryDesc, eflags);
 	else
 		standard_ExecutorStart(queryDesc, eflags);
+
+	if (need_to_handle_portal)
+	{
+		portalContext *portalCtx = pgsk_portal_context_create(queryDesc,
+														 nesting_level, enabled);
+
+		if (enabled)
+			pgsk_portal_context_accumulate(portalCtx, &start);
+	}
 }
 
 /*
- * ExecutorRun hook: all we need do is track nesting depth
+ * ExecutorRun hook: accumulate each execution interval independently
  */
 static void
 pgsk_ExecutorRun(QueryDesc *queryDesc,
@@ -1087,6 +1159,16 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 #endif
 )
 {
+	portalContext *portalCtx = pgsk_portal_context_find(queryDesc);
+	struct rusage start;
+
+	if (portalCtx && portalCtx->tracked)
+		getrusage(RUSAGE_SELF, &start);
+#if PG_VERSION_NUM >= 90600
+	/* Another executor may have run since the preceding FETCH. */
+	if (portalCtx && portalCtx->tracked && !IsParallelWorker())
+		pgsk_set_queryid(queryDesc->plannedstmt->queryId);
+#endif
 	nesting_level++;
 	PG_TRY();
 	{
@@ -1110,14 +1192,27 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	if (portalCtx && portalCtx->tracked)
+		pgsk_portal_context_accumulate(portalCtx, &start);
 }
 
 /*
- * ExecutorFinish hook: all we need do is track nesting depth
+ * ExecutorFinish hook: include deferred executor work
  */
 static void
 pgsk_ExecutorFinish(QueryDesc *queryDesc)
 {
+	portalContext *portalCtx = pgsk_portal_context_find(queryDesc);
+	struct rusage start;
+
+	if (portalCtx && portalCtx->tracked)
+		getrusage(RUSAGE_SELF, &start);
+#if PG_VERSION_NUM >= 90600
+	/* Another executor may have run since the preceding FETCH. */
+	if (portalCtx && portalCtx->tracked && !IsParallelWorker())
+		pgsk_set_queryid(queryDesc->plannedstmt->queryId);
+#endif
 	nesting_level++;
 	PG_TRY();
 	{
@@ -1133,21 +1228,31 @@ pgsk_ExecutorFinish(QueryDesc *queryDesc)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	if (portalCtx && portalCtx->tracked)
+		pgsk_portal_context_accumulate(portalCtx, &start);
 }
 
 static void
 pgsk_ExecutorEnd (QueryDesc *queryDesc)
 {
 	pgsk_queryid queryId;
-	struct rusage rusage_end;
+	portalContext *portalCtx = pgsk_portal_context_find(queryDesc);
 	pgskCounters counters;
+	int level = portalCtx ? portalCtx->level : nesting_level;
 
-	if (pgsk_enabled(nesting_level))
+	if (portalCtx ? portalCtx->tracked : pgsk_enabled(nesting_level))
 	{
-		struct rusage *rusage_start = &exec_rusage_start[nesting_level];
+		if (portalCtx)
+			counters = portalCtx->counters;
+		else
+		{
+			struct rusage end;
 
-		/* capture kernel usage stats in rusage_end */
-		getrusage(RUSAGE_SELF, &rusage_end);
+			getrusage(RUSAGE_SELF, &end);
+			pgsk_compute_counters(&counters,
+								  &exec_rusage_start[nesting_level], &end);
+		}
 
 #if PG_VERSION_NUM >= 90600
 		if (IsParallelWorker())
@@ -1156,18 +1261,27 @@ pgsk_ExecutorEnd (QueryDesc *queryDesc)
 #endif
 		queryId = queryDesc->plannedstmt->queryId;
 
-		pgsk_compute_counters(&counters, rusage_start, &rusage_end, queryDesc);
+		pgsk_correct_cpu_counters(&counters, queryDesc);
 
 		/* store current number of block reads and writes */
-		pgsk_entry_store(queryId, PGSK_EXEC, counters);
+		pgsk_entry_store(queryId, PGSK_EXEC, counters, level);
 
 		if (pgsk_counters_hook)
 		    pgsk_counters_hook(&counters,
 							   (const char *)queryDesc->sourceText,
-							   nesting_level,
+							   level,
 							   PGSK_EXEC);
 	}
 
+#if PG_VERSION_NUM < 90500
+	if (portalCtx)
+	{
+		hash_search(pgsk_exec_states, &queryDesc, HASH_REMOVE, NULL);
+		pfree(portalCtx);
+	}
+#endif
+
+	/* ExecutorEnd may delete es_query_cxt and invoke our cleanup callback. */
 	/* give control back to PostgreSQL */
 	if (prev_ExecutorEnd)
 		prev_ExecutorEnd(queryDesc);
@@ -1383,4 +1497,146 @@ pg_stat_kcache_internal(FunctionCallInfo fcinfo, pgskVersion api_version)
 	}
 
 	LWLockRelease(pgsk->lock);
+}
+
+/*
+ * PortalStart assigns portal->queryDesc only after ExecutorStart returns.
+ * At this stage identify the portal's executor by its plan and startup status.
+ * The plan check excludes nested executors running under the same ActivePortal.
+ * Both named and unnamed SELECT portals may be suspended between ExecutorRun
+ * calls, so the portal name does not determine whether tracking is needed.
+ */
+static bool
+pgsk_is_portal_query(QueryDesc *queryDesc)
+{
+	return ActivePortal != NULL &&
+		ActivePortal->status == PORTAL_DEFINED &&
+		ActivePortal->strategy == PORTAL_ONE_SELECT &&
+		list_length(ActivePortal->stmts) == 1 &&
+		linitial(ActivePortal->stmts) == queryDesc->plannedstmt;
+}
+
+#if PG_VERSION_NUM >= 90500
+static void
+pgsk_portal_context_cleanup(void *arg)
+{
+	portalContext *portalCtx = (portalContext *) arg;
+
+	hash_search(pgsk_exec_states, &portalCtx->query_desc, HASH_REMOVE, NULL);
+}
+#else
+/* PostgreSQL 9.4 has no memory context callbacks. */
+static void
+pgsk_portal_context_release(ResourceReleasePhase phase, bool isCommit,
+				  bool isTopLevel, void *arg)
+{
+	HASH_SEQ_STATUS scan = {0};
+	pgskPortalHashEntry *portalHashEntry = NULL;
+
+	if (phase != RESOURCE_RELEASE_AFTER_LOCKS)
+		return;
+
+	hash_seq_init(&scan, pgsk_exec_states);
+	while ((portalHashEntry = hash_seq_search(&scan)) != NULL)
+	{
+		portalContext *portalCtx = portalHashEntry->portalCtx;
+
+		if (!portalCtx)
+		{
+			QueryDesc *query_desc = portalHashEntry->query_desc;
+
+			hash_search(pgsk_exec_states, &query_desc, HASH_REMOVE, NULL);
+		}
+		else if (portalCtx->owner == CurrentResourceOwner)
+		{
+			hash_search(pgsk_exec_states, &portalCtx->query_desc, HASH_REMOVE, NULL);
+			pfree(portalCtx);
+		}
+	}
+}
+#endif
+
+static portalContext *
+pgsk_portal_context_create(QueryDesc *queryDesc, int level, bool tracked)
+{
+	portalContext *portalCtx = NULL;
+	pgskPortalHashEntry *portalHashEntry = NULL;
+
+	if (!pgsk_exec_states)
+	{
+		HASHCTL ctl = {0};
+		ctl.keysize = sizeof(QueryDesc *);
+		ctl.hash = tag_hash;
+		ctl.entrysize = sizeof(pgskPortalHashEntry);
+		ctl.hcxt = TopMemoryContext;
+		pgsk_exec_states = hash_create("pg_stat_kcache executors", 16,
+									  &ctl, HASH_ELEM | HASH_FUNCTION | HASH_CONTEXT);
+	}
+
+#if PG_VERSION_NUM < 90500
+	/* Retry registration if a preceding attempt ran out of memory. */
+	if (!pgsk_portal_callback_registered)
+	{
+		RegisterResourceReleaseCallback(pgsk_portal_context_release, NULL);
+		pgsk_portal_callback_registered = true;
+	}
+#endif
+
+#if PG_VERSION_NUM >= 90500
+	portalCtx = MemoryContextAllocZero(queryDesc->estate->es_query_cxt,
+								   sizeof(portalContext));
+	portalCtx->query_desc = queryDesc;
+	portalCtx->cleanup.func = pgsk_portal_context_cleanup;
+	portalCtx->cleanup.arg = portalCtx;
+	MemoryContextRegisterResetCallback(queryDesc->estate->es_query_cxt,
+									   &portalCtx->cleanup);
+#else
+	/* Insert first, so allocation failure cannot leak an unindexed state. */
+	portalHashEntry = hash_search(pgsk_exec_states, &queryDesc, HASH_ENTER, NULL);
+	portalHashEntry->portalCtx = NULL;
+	portalCtx = MemoryContextAllocZero(TopMemoryContext, sizeof(portalContext));
+	portalCtx->query_desc = queryDesc;
+	portalCtx->owner = CurrentResourceOwner;
+#endif
+	portalHashEntry = hash_search(pgsk_exec_states, &queryDesc, HASH_ENTER, NULL);
+	portalHashEntry->portalCtx = portalCtx;
+	portalCtx->level = level;
+	portalCtx->tracked = tracked;
+
+	return portalCtx;
+}
+
+static portalContext *
+pgsk_portal_context_find(QueryDesc *queryDesc)
+{
+	pgskPortalHashEntry *portalHashEntry = NULL;
+
+	if (!pgsk_exec_states || hash_get_num_entries(pgsk_exec_states) == 0)
+		return NULL;
+	portalHashEntry = hash_search(pgsk_exec_states, &queryDesc, HASH_FIND, NULL);
+	return portalHashEntry ? portalHashEntry->portalCtx : NULL;
+}
+
+static void
+pgsk_portal_context_accumulate(portalContext *portalCtx, struct rusage *start)
+{
+	struct rusage end = {0};
+	pgskCounters delta = {0};
+
+	getrusage(RUSAGE_SELF, &end);
+	pgsk_compute_counters(&delta, start, &end);
+	portalCtx->counters.utime += delta.utime;
+	portalCtx->counters.stime += delta.stime;
+#ifdef HAVE_GETRUSAGE
+	portalCtx->counters.minflts += delta.minflts;
+	portalCtx->counters.majflts += delta.majflts;
+	portalCtx->counters.nswaps += delta.nswaps;
+	portalCtx->counters.reads += delta.reads;
+	portalCtx->counters.writes += delta.writes;
+	portalCtx->counters.msgsnds += delta.msgsnds;
+	portalCtx->counters.msgrcvs += delta.msgrcvs;
+	portalCtx->counters.nsignals += delta.nsignals;
+	portalCtx->counters.nvcsws += delta.nvcsws;
+	portalCtx->counters.nivcsws += delta.nivcsws;
+#endif
 }
