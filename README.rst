@@ -80,6 +80,20 @@ The following GUCs can be configured, in ``postgresql.conf``:
   issued directly by clients), all to also track nested statements (such as
   statements invoked within functions), or none to disable statement statistics
   collection.
+- *pg_stat_kcache.track_errors* (bool, default off): includes resources consumed
+  before SQL errors and cancellations in executor initialization, execution,
+  and finalization. Planning failures are included when track_planning is
+  enabled. Enable the setting before starting the statements to be tracked.
+  Failed operations add to the existing counters, and the original error is
+  propagated even if writing statistics fails. Failed instrumentation is not
+  used for the short-query CPU correction. Ordinary executors keep their start
+  snapshot and accounting flags in static slots indexed by nesting depth,
+  without allocating per-executor state. They use a single start/end resource
+  interval. With track_portals enabled, portals retain separate dynamic state
+  and failed portals include their previously accumulated intervals. With
+  track_portals disabled, overlapping executors at the same nesting depth
+  retain the limitations of the original accounting method.
+
 - *pg_stat_kcache.track_portals* (bool, default off): measures resource usage
   separately for each executor call of named and unnamed SELECT portals,
   including SQL/SPI cursors and ordinary client SELECT statements. This adds

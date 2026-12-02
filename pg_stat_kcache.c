@@ -141,16 +141,26 @@ typedef enum pgskVersion
 /* Magic number identifying the stats file format */
 static const uint32 PGSK_FILE_HEADER = 0x20240914;
 
-/* Executors without per-portal state use the original start/end measurement. */
-static struct	rusage exec_rusage_start[PGSK_MAX_NESTED_LEVEL];
+/* Ordinary executors retain a static start/end measurement per nesting level. */
+typedef struct pgskExecSlot
+{
+	QueryDesc *query_desc;
+	struct rusage start;
+	bool failed;
+	bool reported;
+} pgskExecSlot;
 
-/* Portal executors need separate accumulators because execution can be suspended. */
+static pgskExecSlot exec_slots[PGSK_MAX_NESTED_LEVEL];
+
+/* Executor state supports suspended portals and error cleanup. */
 typedef struct portalContext
 {
 	QueryDesc *query_desc;
 	pgskCounters counters;
 	int level; /* nesting level at ExecutorStart */
 	bool tracked;
+	bool failed;
+	bool reported;
 #if PG_VERSION_NUM >= 90500
 	MemoryContextCallback cleanup;
 #else
@@ -255,6 +265,7 @@ static const struct config_enum_entry pgs_track_options[] =
 
 static int	pgsk_track = PGSK_TRACK_TOP;	/* tracking level */
 static bool pgsk_track_portals = false; /* measure SELECT portal execution intervals */
+static bool pgsk_track_errors = false; /* include resource usage before errors */
 #if PG_VERSION_NUM >= 130000
 static bool pgsk_track_planning = false;	/* whether to track planning duration */
 #endif
@@ -334,6 +345,7 @@ static void pgsk_set_queryid(pgsk_queryid queryid);
 
 static int	pgsk_linux_hz = 0;
 
+static pgskExecSlot *pgsk_exec_slot_find(QueryDesc *queryDesc);
 static bool pgsk_is_portal_query(QueryDesc *queryDesc);
 #if PG_VERSION_NUM >= 90500
 static void pgsk_portal_context_cleanup(void *arg);
@@ -346,6 +358,12 @@ static portalContext *pgsk_portal_context_create(QueryDesc *queryDesc,
 static portalContext *pgsk_portal_context_find(QueryDesc *queryDesc);
 static void pgsk_portal_context_accumulate(portalContext *portalCtx,
 										 struct rusage *start);
+static void pgsk_store_error(pgsk_queryid queryId, pgskStoreKind kind,
+							 pgskCounters counters, int level,
+							 MemoryContext error_context);
+static void pgsk_handle_exec_error(QueryDesc *queryDesc, portalContext *portalCtx,
+								   pgskExecSlot *execSlot,
+								   struct rusage *start, MemoryContext error_context);
 
 void
 _PG_init(void)
@@ -377,6 +395,17 @@ _PG_init(void)
 							 &pgsk_track,
 							 PGSK_TRACK_TOP,
 							 pgs_track_options,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable("pg_stat_kcache.track_errors",
+							 "Includes resource usage of failed planning and execution.",
+							 "Enable before starting the statements to be tracked.",
+							 &pgsk_track_errors,
+							 false,
 							 PGC_SUSET,
 							 0,
 							 NULL,
@@ -1013,6 +1042,7 @@ pgsk_planner(Query *parse,
 )
 {
 	PlannedStmt *result;
+	MemoryContext error_context = CurrentMemoryContext;
 
 	/* We can't process the query if no queryid has been computed. */
 	if (pgsk_enabled(nesting_level)
@@ -1048,6 +1078,13 @@ pgsk_planner(Query *parse,
 		PG_CATCH();
 		{
 			nesting_level--;
+			if (pgsk_track_errors)
+			{
+				getrusage(RUSAGE_SELF, &rusage_end);
+				pgsk_compute_counters(&counters, rusage_start, &rusage_end);
+				pgsk_store_error(parse->queryId, PGSK_PLAN, counters,
+								 nesting_level, error_context);
+			}
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -1110,14 +1147,24 @@ pgsk_ExecutorStart (QueryDesc *queryDesc, int eflags)
 {
 	bool enabled = pgsk_enabled(nesting_level);
 	bool need_to_handle_portal = pgsk_track_portals && pgsk_is_portal_query(queryDesc);
-	struct rusage start;
+	pgskExecSlot *execSlot = NULL;
+	MemoryContext error_context = CurrentMemoryContext;
+	struct rusage start = {0};
+
+	if (!need_to_handle_portal && nesting_level < PGSK_MAX_NESTED_LEVEL)
+	{
+		execSlot = &exec_slots[nesting_level];
+		execSlot->query_desc = queryDesc;
+		execSlot->failed = false;
+		execSlot->reported = false;
+	}
 
 	if (enabled)
 	{
 		if (need_to_handle_portal)
 			getrusage(RUSAGE_SELF, &start);
 		else
-			getrusage(RUSAGE_SELF, &exec_rusage_start[nesting_level]);
+			getrusage(RUSAGE_SELF, &execSlot->start);
 #if PG_VERSION_NUM >= 90600
 		/* Save the queryid so parallel worker can retrieve it */
 		if (!IsParallelWorker())
@@ -1128,15 +1175,27 @@ pgsk_ExecutorStart (QueryDesc *queryDesc, int eflags)
 	}
 
 	/* give control back to PostgreSQL */
-	if (prev_ExecutorStart)
-		prev_ExecutorStart(queryDesc, eflags);
-	else
-		standard_ExecutorStart(queryDesc, eflags);
+	PG_TRY();
+	{
+		if (prev_ExecutorStart)
+			prev_ExecutorStart(queryDesc, eflags);
+		else
+			standard_ExecutorStart(queryDesc, eflags);
+	}
+	PG_CATCH();
+	{
+		if (enabled && pgsk_track_errors)
+			pgsk_handle_exec_error(queryDesc, NULL, execSlot,
+				need_to_handle_portal ? &start : &execSlot->start,
+				error_context);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	if (need_to_handle_portal)
 	{
 		portalContext *portalCtx = pgsk_portal_context_create(queryDesc,
-														 nesting_level, enabled);
+			nesting_level, enabled);
 
 		if (enabled)
 			pgsk_portal_context_accumulate(portalCtx, &start);
@@ -1160,7 +1219,9 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 )
 {
 	portalContext *portalCtx = pgsk_portal_context_find(queryDesc);
-	struct rusage start;
+	pgskExecSlot *execSlot = portalCtx ? NULL : pgsk_exec_slot_find(queryDesc);
+	MemoryContext error_context = CurrentMemoryContext;
+	struct rusage start = {0};
 
 	if (portalCtx && portalCtx->tracked)
 		getrusage(RUSAGE_SELF, &start);
@@ -1189,6 +1250,14 @@ pgsk_ExecutorRun(QueryDesc *queryDesc,
 	PG_CATCH();
 	{
 		nesting_level--;
+		if (portalCtx)
+			portalCtx->failed = true;
+		else if (execSlot)
+			execSlot->failed = true;
+		if (pgsk_track_errors &&
+			(portalCtx ? portalCtx->tracked : (execSlot && pgsk_enabled(nesting_level))))
+			pgsk_handle_exec_error(queryDesc, portalCtx, execSlot,
+				portalCtx ? &start : &execSlot->start, error_context);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1204,7 +1273,9 @@ static void
 pgsk_ExecutorFinish(QueryDesc *queryDesc)
 {
 	portalContext *portalCtx = pgsk_portal_context_find(queryDesc);
-	struct rusage start;
+	pgskExecSlot *execSlot = portalCtx ? NULL : pgsk_exec_slot_find(queryDesc);
+	MemoryContext error_context = CurrentMemoryContext;
+	struct rusage start = {0};
 
 	if (portalCtx && portalCtx->tracked)
 		getrusage(RUSAGE_SELF, &start);
@@ -1225,6 +1296,14 @@ pgsk_ExecutorFinish(QueryDesc *queryDesc)
 	PG_CATCH();
 	{
 		nesting_level--;
+		if (portalCtx)
+			portalCtx->failed = true;
+		else if (execSlot)
+			execSlot->failed = true;
+		if (pgsk_track_errors &&
+			(portalCtx ? portalCtx->tracked : (execSlot && pgsk_enabled(nesting_level))))
+			pgsk_handle_exec_error(queryDesc, portalCtx, execSlot,
+				portalCtx ? &start : &execSlot->start, error_context);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1238,10 +1317,12 @@ pgsk_ExecutorEnd (QueryDesc *queryDesc)
 {
 	pgsk_queryid queryId;
 	portalContext *portalCtx = pgsk_portal_context_find(queryDesc);
+	pgskExecSlot *execSlot = portalCtx ? NULL : pgsk_exec_slot_find(queryDesc);
 	pgskCounters counters;
 	int level = portalCtx ? portalCtx->level : nesting_level;
 
-	if (portalCtx ? portalCtx->tracked : pgsk_enabled(nesting_level))
+	if (portalCtx ? (portalCtx->tracked && !portalCtx->failed && !portalCtx->reported) :
+		(pgsk_enabled(nesting_level) && (!execSlot || (!execSlot->failed && !execSlot->reported))))
 	{
 		if (portalCtx)
 			counters = portalCtx->counters;
@@ -1250,8 +1331,9 @@ pgsk_ExecutorEnd (QueryDesc *queryDesc)
 			struct rusage end;
 
 			getrusage(RUSAGE_SELF, &end);
+			/* Unmatched slots retain legacy accounting when portal tracking is off. */
 			pgsk_compute_counters(&counters,
-								  &exec_rusage_start[nesting_level], &end);
+								  &exec_slots[nesting_level].start, &end);
 		}
 
 #if PG_VERSION_NUM >= 90600
@@ -1265,6 +1347,10 @@ pgsk_ExecutorEnd (QueryDesc *queryDesc)
 
 		/* store current number of block reads and writes */
 		pgsk_entry_store(queryId, PGSK_EXEC, counters, level);
+		if (portalCtx)
+			portalCtx->reported = true;
+		else if (execSlot)
+			execSlot->reported = true;
 
 		if (pgsk_counters_hook)
 		    pgsk_counters_hook(&counters,
@@ -1499,6 +1585,17 @@ pg_stat_kcache_internal(FunctionCallInfo fcinfo, pgskVersion api_version)
 	LWLockRelease(pgsk->lock);
 }
 
+/* A reused nesting slot must still belong to this executor. */
+static pgskExecSlot *
+pgsk_exec_slot_find(QueryDesc *queryDesc)
+{
+	if (nesting_level >= PGSK_MAX_NESTED_LEVEL ||
+		exec_slots[nesting_level].query_desc != queryDesc)
+		return NULL;
+
+	return &exec_slots[nesting_level];
+}
+
 /*
  * PortalStart assigns portal->queryDesc only after ExecutorStart returns.
  * At this stage identify the portal's executor by its plan and startup status.
@@ -1639,4 +1736,69 @@ pgsk_portal_context_accumulate(portalContext *portalCtx, struct rusage *start)
 	portalCtx->counters.nvcsws += delta.nvcsws;
 	portalCtx->counters.nivcsws += delta.nivcsws;
 #endif
+}
+
+/* Recording statistics must not replace the error raised by the statement. */
+static void
+pgsk_store_error(pgsk_queryid queryId, pgskStoreKind kind,
+				 pgskCounters counters, int level, MemoryContext error_context)
+{
+	MemoryContext old_context = MemoryContextSwitchTo(error_context);
+	ErrorData *error = CopyErrorData();
+
+	FlushErrorState();
+	PG_TRY();
+	{
+		pgsk_entry_store(queryId, kind, counters, level);
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(old_context);
+	ReThrowError(error);
+}
+
+static void
+pgsk_handle_exec_error(QueryDesc *queryDesc, portalContext *portalCtx,
+					   pgskExecSlot *execSlot, struct rusage *start,
+					   MemoryContext error_context)
+{
+	pgsk_queryid queryId = 0;
+	pgskCounters counters = {0};
+	int level = portalCtx ? portalCtx->level : nesting_level;
+
+	if ((portalCtx && portalCtx->reported) || (execSlot && execSlot->reported))
+		PG_RE_THROW();
+
+	if (portalCtx)
+	{
+		pgsk_portal_context_accumulate(portalCtx, start);
+		counters = portalCtx->counters;
+	}
+	else
+	{
+		struct rusage end = {0};
+
+		if (execSlot)
+			start = &execSlot->start;
+		getrusage(RUSAGE_SELF, &end);
+		pgsk_compute_counters(&counters, start, &end);
+	}
+
+#if PG_VERSION_NUM >= 90600
+	if (IsParallelWorker())
+		queryId = pgsk->queryids[ParallelLeaderProcNumber];
+	else
+#endif
+		queryId = queryDesc->plannedstmt->queryId;
+
+	if (portalCtx)
+		portalCtx->reported = true;
+	else if (execSlot)
+		execSlot->reported = true;
+
+	/* Failed instrumentation may be incomplete, so retain the rusage values. */
+	pgsk_store_error(queryId, PGSK_EXEC, counters, level, error_context);
 }
